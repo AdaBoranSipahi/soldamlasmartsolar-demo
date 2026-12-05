@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   CloudRain,
@@ -18,6 +18,7 @@ import {
   Thermometer,
   Wifi,
   WifiOff,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -146,6 +147,10 @@ export const DecisionSimulator: React.FC<DecisionSimulatorProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<LocationOption[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [hasSearched, setHasSearched] = useState(false);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
 
   const { crop, soil, startThreshold, stopThreshold } = computeHysteresisBounds(
     inputs.cropId,
@@ -153,9 +158,22 @@ export const DecisionSimulator: React.FC<DecisionSimulatorProps> = ({
   );
 
   useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(event.target as Node)) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
+  useEffect(() => {
     const trimmed = searchQuery.trim();
     if (trimmed.length < 2) {
       setSearchResults([]);
+      setSearching(false);
+      setSearchError(null);
+      setHasSearched(false);
       return;
     }
 
@@ -163,11 +181,19 @@ export const DecisionSimulator: React.FC<DecisionSimulatorProps> = ({
     const timer = window.setTimeout(async () => {
       try {
         setSearching(true);
+        setSearchError(null);
         const results = await searchLocationsTr(trimmed, controller.signal);
-        setSearchResults(results);
+        if (!controller.signal.aborted) {
+          setSearchResults(results);
+          setHasSearched(true);
+          setSearchOpen(true);
+        }
       } catch {
         if (!controller.signal.aborted) {
           setSearchResults([]);
+          setSearchError('Konum servisine ulaşılamadı.');
+          setHasSearched(true);
+          setSearchOpen(true);
         }
       } finally {
         if (!controller.signal.aborted) {
@@ -307,7 +333,7 @@ export const DecisionSimulator: React.FC<DecisionSimulatorProps> = ({
             </select>
 
             {/* Quick City/District Search */}
-            <div className="relative mt-2">
+            <div ref={searchBoxRef} className="relative mt-2">
               <div className="relative flex items-center">
                 <Search
                   className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400"
@@ -316,26 +342,71 @@ export const DecisionSimulator: React.FC<DecisionSimulatorProps> = ({
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onFocus={() => {
+                    if (searchQuery.trim().length >= 2) setSearchOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setSearchOpen(false);
+                    }
+                  }}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setSearchOpen(true);
+                  }}
                   placeholder="İlçe veya şehir ara (örn. Nazilli, Polatlı)..."
                   aria-label="İlçe veya şehir ara"
-                  className="min-h-[36px] w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 text-xs text-slate-800 placeholder:text-slate-400 focus:border-sky-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                  aria-expanded={searchOpen && (searching || hasSearched)}
+                  className="min-h-[36px] w-full rounded-lg border border-slate-200 bg-white pl-8 pr-8 text-xs text-slate-800 placeholder:text-slate-400 focus:border-sky-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
                 />
+                {searchQuery.length > 0 && (
+                  <button
+                    type="button"
+                    aria-label="Konum aramasını temizle"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSearchResults([]);
+                      setSearchOpen(false);
+                      setHasSearched(false);
+                      setSearchError(null);
+                    }}
+                    className="absolute right-2 rounded p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
               </div>
 
-              {(searching || searchResults.length > 0) && (
-                <div className="absolute z-20 mt-1 w-full overflow-hidden rounded-lg border border-slate-200 bg-white shadow-lg dark:border-slate-700 dark:bg-slate-900">
+              {searchOpen && (searching || hasSearched) && (
+                <div
+                  role="listbox"
+                  aria-label="Konum arama sonuçları"
+                  className="absolute z-20 mt-1 w-full overflow-hidden rounded-lg border border-slate-200 bg-white shadow-lg dark:border-slate-700 dark:bg-slate-900"
+                >
                   {searching ? (
-                    <div className="px-3 py-2 text-xs text-slate-500">Konum aranıyor...</div>
+                    <div className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400">
+                      Konum aranıyor...
+                    </div>
+                  ) : searchError ? (
+                    <div className="px-3 py-2.5 text-xs text-amber-700 dark:text-amber-400">
+                      {searchError}
+                    </div>
+                  ) : searchResults.length === 0 ? (
+                    <div className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400">
+                      Eşleşen konum bulunamadı.
+                    </div>
                   ) : (
                     searchResults.map((res) => (
                       <button
                         key={res.id}
                         type="button"
+                        role="option"
                         onClick={() => {
                           onSelectLocation(res);
                           setSearchQuery('');
                           setSearchResults([]);
+                          setSearchOpen(false);
+                          setHasSearched(false);
                         }}
                         className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
                       >

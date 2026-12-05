@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { ArrowDown, Moon, Sun } from 'lucide-react';
 import {
   DEFAULT_SIMULATOR_INPUTS,
@@ -23,10 +23,122 @@ function formatCurrentTime(): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+interface SimulatorState {
+  inputs: SimulatorInputs;
+  hysteresisActive: boolean;
+  manualWeatherOverride: boolean;
+}
+
+type SimulatorAction =
+  | {
+      type: 'UPDATE_INPUTS';
+      partial: Partial<SimulatorInputs>;
+      isWeatherSlider?: boolean;
+      liveWeather: LiveWeatherData | null;
+    }
+  | {
+      type: 'APPLY_LIVE_WEATHER';
+      weather: LiveWeatherData;
+      force?: boolean;
+    }
+  | {
+      type: 'APPLY_PRESET';
+      preset: Omit<SimulatorInputs, 'cropId' | 'soilId'>;
+    }
+  | {
+      type: 'RESET';
+      liveWeather: LiveWeatherData | null;
+    };
+
+function resolveHysteresis(nextInputs: SimulatorInputs, prevLatch: boolean): boolean {
+  const { startThreshold, stopThreshold } = computeHysteresisBounds(
+    nextInputs.cropId,
+    nextInputs.soilId
+  );
+  if (nextInputs.soilMoisture >= stopThreshold) return false;
+  if (nextInputs.soilMoisture < startThreshold) return true;
+  return prevLatch;
+}
+
+function simulatorReducer(state: SimulatorState, action: SimulatorAction): SimulatorState {
+  switch (action.type) {
+    case 'UPDATE_INPUTS': {
+      const nextManualOverride = action.isWeatherSlider ? true : state.manualWeatherOverride;
+      let nextInputs: SimulatorInputs = { ...state.inputs, ...action.partial };
+
+      if (action.partial.apiConnected === true && action.liveWeather && !nextManualOverride) {
+        nextInputs = {
+          ...nextInputs,
+          rainProbability: action.liveWeather.rainProbability24h,
+          solarPower: action.liveWeather.estimatedPvPowerW,
+        };
+      }
+
+      return {
+        inputs: nextInputs,
+        hysteresisActive: resolveHysteresis(nextInputs, state.hysteresisActive),
+        manualWeatherOverride: nextManualOverride,
+      };
+    }
+
+    case 'APPLY_LIVE_WEATHER': {
+      if (!action.force && !state.inputs.apiConnected) {
+        return state;
+      }
+      const nextInputs: SimulatorInputs = {
+        ...state.inputs,
+        apiConnected: action.force ? true : state.inputs.apiConnected,
+        rainProbability: action.weather.rainProbability24h,
+        solarPower: action.weather.estimatedPvPowerW,
+      };
+      return {
+        inputs: nextInputs,
+        hysteresisActive: resolveHysteresis(nextInputs, state.hysteresisActive),
+        manualWeatherOverride: false,
+      };
+    }
+
+    case 'APPLY_PRESET': {
+      const nextInputs: SimulatorInputs = {
+        ...state.inputs,
+        ...action.preset,
+      };
+      const { startThreshold } = computeHysteresisBounds(nextInputs.cropId, nextInputs.soilId);
+      return {
+        inputs: nextInputs,
+        hysteresisActive: nextInputs.soilMoisture < startThreshold,
+        manualWeatherOverride: true,
+      };
+    }
+
+    case 'RESET': {
+      const baseInputs: SimulatorInputs = action.liveWeather
+        ? {
+            ...DEFAULT_SIMULATOR_INPUTS,
+            rainProbability: action.liveWeather.rainProbability24h,
+            solarPower: action.liveWeather.estimatedPvPowerW,
+          }
+        : DEFAULT_SIMULATOR_INPUTS;
+      return {
+        inputs: baseInputs,
+        hysteresisActive: true,
+        manualWeatherOverride: false,
+      };
+    }
+
+    default:
+      return state;
+  }
+}
+
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(false);
-  const [inputs, setInputs] = useState<SimulatorInputs>(DEFAULT_SIMULATOR_INPUTS);
-  const [hysteresisActive, setHysteresisActive] = useState<boolean>(true);
+  const [simState, dispatch] = useReducer(simulatorReducer, {
+    inputs: DEFAULT_SIMULATOR_INPUTS,
+    hysteresisActive: true,
+    manualWeatherOverride: false,
+  });
+
   const [logs, setLogs] = useState<TelemetryLogRow[]>(INITIAL_TELEMETRY_LOGS);
   const [liveStreamEnabled, setLiveStreamEnabled] = useState<boolean>(false);
   const [justLogged, setJustLogged] = useState<boolean>(false);
@@ -36,8 +148,12 @@ export default function App() {
   const [liveWeather, setLiveWeather] = useState<LiveWeatherData | null>(null);
   const [weatherLoading, setWeatherLoading] = useState<boolean>(false);
   const [weatherError, setWeatherError] = useState<string | null>(null);
-  const [manualWeatherOverride, setManualWeatherOverride] = useState<boolean>(false);
+
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const logSeqRef = useRef<number>(0);
+  const logTimeoutRef = useRef<number | null>(null);
+  const latestSimRef = useRef(simState);
+  latestSimRef.current = simState;
 
   useEffect(() => {
     const root = document.documentElement;
@@ -48,52 +164,40 @@ export default function App() {
     }
   }, [darkMode]);
 
-  const loadWeather = useCallback(
-    async (loc: LocationOption, applyToSliders: boolean) => {
-      if (fetchAbortRef.current) {
-        fetchAbortRef.current.abort();
+  const loadWeather = useCallback(async (loc: LocationOption, applyToSliders: boolean) => {
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
+    setWeatherLoading(true);
+    setWeatherError(null);
+
+    try {
+      const weather = await fetchLiveWeatherForLocation(
+        loc.latitude,
+        loc.longitude,
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
+
+      setLiveWeather(weather);
+      if (applyToSliders) {
+        dispatch({ type: 'APPLY_LIVE_WEATHER', weather });
       }
-      const controller = new AbortController();
-      fetchAbortRef.current = controller;
-
-      setWeatherLoading(true);
-      setWeatherError(null);
-
-      try {
-        const weather = await fetchLiveWeatherForLocation(
-          loc.latitude,
-          loc.longitude,
-          controller.signal
+    } catch {
+      if (!controller.signal.aborted) {
+        setWeatherError(
+          'Canlı meteoroloji servisine şu an ulaşılamıyor; son geçerli değerler korunuyor.'
         );
-        if (controller.signal.aborted) return;
-
-        setLiveWeather(weather);
-        if (applyToSliders) {
-          setInputs((prev) =>
-            prev.apiConnected
-              ? {
-                  ...prev,
-                  rainProbability: weather.rainProbability24h,
-                  solarPower: weather.estimatedPvPowerW,
-                }
-              : prev
-          );
-          setManualWeatherOverride(false);
-        }
-      } catch {
-        if (!controller.signal.aborted) {
-          setWeatherError(
-            'Canlı meteoroloji servisine şu an ulaşılamıyor; son geçerli değerler korunuyor.'
-          );
-        }
-      } finally {
-        if (!controller.signal.aborted) {
-          setWeatherLoading(false);
-        }
       }
-    },
-    []
-  );
+    } finally {
+      if (!controller.signal.aborted) {
+        setWeatherLoading(false);
+      }
+    }
+  }, []);
 
   // Fetch live meteorological data whenever selected location changes
   useEffect(() => {
@@ -106,42 +210,20 @@ export default function App() {
   }, [selectedLocation, loadWeather]);
 
   const evaluation = useMemo(
-    () => evaluateEsp32Decision(inputs, hysteresisActive),
-    [inputs, hysteresisActive]
+    () => evaluateEsp32Decision(simState.inputs, simState.hysteresisActive),
+    [simState.inputs, simState.hysteresisActive]
   );
 
   const handleUpdateInputs = useCallback(
     (partial: Partial<SimulatorInputs>, isWeatherSlider = false) => {
-      if (isWeatherSlider) {
-        setManualWeatherOverride(true);
-      }
-
-      setInputs((prev) => {
-        const next = { ...prev, ...partial };
-        const { startThreshold, stopThreshold } = computeHysteresisBounds(
-          next.cropId,
-          next.soilId
-        );
-
-        setHysteresisActive((prevLatch) => {
-          if (next.soilMoisture >= stopThreshold) return false;
-          if (next.soilMoisture < startThreshold) return true;
-          return prevLatch;
-        });
-
-        // If reconnecting API while not manually overridden, sync live weather
-        if (partial.apiConnected === true && liveWeather && !manualWeatherOverride) {
-          return {
-            ...next,
-            rainProbability: liveWeather.rainProbability24h,
-            solarPower: liveWeather.estimatedPvPowerW,
-          };
-        }
-
-        return next;
+      dispatch({
+        type: 'UPDATE_INPUTS',
+        partial,
+        isWeatherSlider,
+        liveWeather,
       });
     },
-    [liveWeather, manualWeatherOverride]
+    [liveWeather]
   );
 
   const handleSelectLocation = useCallback((loc: LocationOption) => {
@@ -153,7 +235,6 @@ export default function App() {
       });
     }
     setSelectedLocation(loc);
-    setManualWeatherOverride(false);
   }, []);
 
   const handleUseCurrentGps = useCallback(() => {
@@ -184,68 +265,65 @@ export default function App() {
 
   const handleSyncLiveWeather = useCallback(() => {
     if (!liveWeather) return;
-    setInputs((prev) => ({
-      ...prev,
-      apiConnected: true,
-      rainProbability: liveWeather.rainProbability24h,
-      solarPower: liveWeather.estimatedPvPowerW,
-    }));
-    setManualWeatherOverride(false);
+    dispatch({ type: 'APPLY_LIVE_WEATHER', weather: liveWeather, force: true });
   }, [liveWeather]);
 
   const handleApplyPreset = useCallback(
     (preset: Omit<SimulatorInputs, 'cropId' | 'soilId'>) => {
-      setManualWeatherOverride(true);
-      setInputs((prev) => {
-        const next: SimulatorInputs = {
-          ...prev,
-          ...preset,
-        };
-        const { startThreshold } = computeHysteresisBounds(next.cropId, next.soilId);
-        setHysteresisActive(next.soilMoisture < startThreshold);
-        return next;
-      });
+      dispatch({ type: 'APPLY_PRESET', preset });
     },
     []
   );
 
   const handleReset = useCallback(() => {
-    setSelectedLocation(LOCATION_PRESETS[0]);
-    setManualWeatherOverride(false);
-    setInputs(DEFAULT_SIMULATOR_INPUTS);
-    setHysteresisActive(true);
-    loadWeather(LOCATION_PRESETS[0], true);
-  }, [loadWeather]);
+    if (selectedLocation.id !== LOCATION_PRESETS[0].id) {
+      dispatch({ type: 'RESET', liveWeather: null });
+      setSelectedLocation(LOCATION_PRESETS[0]);
+    } else {
+      dispatch({ type: 'RESET', liveWeather });
+      loadWeather(LOCATION_PRESETS[0], true);
+    }
+  }, [selectedLocation.id, liveWeather, loadWeather]);
 
-  const appendTelemetryRow = useCallback(
-    (sampleInputs: SimulatorInputs, latch: boolean) => {
-      const sampleEval = evaluateEsp32Decision(sampleInputs, latch);
-      const newRow: TelemetryLogRow = {
-        id: `log-${Date.now()}`,
-        timestamp: formatCurrentTime(),
-        soilMoisture: sampleInputs.soilMoisture,
-        solarPower: sampleInputs.solarPower,
-        pumpCurrent: sampleEval.pumpCurrentAmp,
-        decisionStatus: sampleEval.safeMode
-          ? `${sampleEval.statusLabel.split(' (')[0]} (Güvenli Mod)`
-          : sampleEval.statusLabel,
-        tone: sampleEval.tone,
-        safeMode: sampleEval.safeMode,
-      };
-      setLogs((prev) => [newRow, ...prev].slice(0, 20));
-    },
-    []
-  );
+  const appendTelemetryRow = useCallback((sampleInputs: SimulatorInputs, latch: boolean) => {
+    const sampleEval = evaluateEsp32Decision(sampleInputs, latch);
+    logSeqRef.current += 1;
+    const newRow: TelemetryLogRow = {
+      id: `log-${Date.now()}-${logSeqRef.current}`,
+      timestamp: formatCurrentTime(),
+      soilMoisture: sampleInputs.soilMoisture,
+      solarPower: sampleInputs.solarPower,
+      pumpCurrent: sampleEval.pumpCurrentAmp,
+      decisionStatus: sampleEval.safeMode
+        ? `${sampleEval.statusLabel} · Güvenli Mod`
+        : sampleEval.statusLabel,
+      tone: sampleEval.tone,
+      safeMode: sampleEval.safeMode,
+    };
+    setLogs((prev) => [newRow, ...prev].slice(0, 20));
+  }, []);
 
   const handleLogCurrentState = useCallback(() => {
-    appendTelemetryRow(inputs, hysteresisActive);
+    appendTelemetryRow(simState.inputs, simState.hysteresisActive);
     setJustLogged(true);
-    window.setTimeout(() => setJustLogged(false), 1800);
-  }, [appendTelemetryRow, inputs, hysteresisActive]);
+    if (logTimeoutRef.current !== null) {
+      window.clearTimeout(logTimeoutRef.current);
+    }
+    logTimeoutRef.current = window.setTimeout(() => setJustLogged(false), 1800);
+  }, [appendTelemetryRow, simState.inputs, simState.hysteresisActive]);
+
+  useEffect(() => {
+    return () => {
+      if (logTimeoutRef.current !== null) {
+        window.clearTimeout(logTimeoutRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!liveStreamEnabled) return;
     const intervalId = window.setInterval(() => {
+      const { inputs, hysteresisActive } = latestSimRef.current;
       const jitterMoisture = Math.min(
         100,
         Math.max(0, inputs.soilMoisture + Math.round((Math.random() - 0.5) * 2))
@@ -265,7 +343,7 @@ export default function App() {
     }, 4000);
 
     return () => window.clearInterval(intervalId);
-  }, [liveStreamEnabled, inputs, hysteresisActive, appendTelemetryRow]);
+  }, [liveStreamEnabled, appendTelemetryRow]);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 transition-colors dark:bg-[#090D16] dark:text-slate-100">
@@ -359,19 +437,19 @@ export default function App() {
 
         {/* Module 1: Interactive ESP32 Decision Simulator */}
         <DecisionSimulator
-          inputs={inputs}
+          inputs={simState.inputs}
           evaluation={evaluation}
-          wasPumpActive={hysteresisActive}
+          wasPumpActive={simState.hysteresisActive}
           selectedLocation={selectedLocation}
           customLocations={customLocations}
           liveWeather={liveWeather}
           weatherLoading={weatherLoading}
           weatherError={weatherError}
-          manualWeatherOverride={manualWeatherOverride}
+          manualWeatherOverride={simState.manualWeatherOverride}
           onUpdateInputs={handleUpdateInputs}
           onSelectLocation={handleSelectLocation}
           onUseCurrentGps={handleUseCurrentGps}
-          onRefreshWeather={() => loadWeather(selectedLocation, !manualWeatherOverride)}
+          onRefreshWeather={() => loadWeather(selectedLocation, !simState.manualWeatherOverride)}
           onSyncLiveWeather={handleSyncLiveWeather}
           onApplyPreset={handleApplyPreset}
           onReset={handleReset}
