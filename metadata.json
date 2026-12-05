@@ -1,0 +1,6 @@
+{
+  "name": "SolDamla",
+  "description": "Güneş enerjili otonom tarımsal sulama için enerji ve su yönetimi kontrol paneli.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
